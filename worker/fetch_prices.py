@@ -433,11 +433,11 @@ async def check_referent(fb, client=None, log=print, opener=urllib.request.urlop
             raise ValueError(f"faylda qatorlar juda kam ({nrows} ta)")
     except Exception as e:
         msg = f"{type(e).__name__}: {e}"[:200]
-        fb.set("tgprice/_ref", dict(prev, checkedAt=now, error=msg))
+        fb.set("tgprice/_ref", dict(prev, checkedAt=now, error=msg, notify=REF_NOTIFY))
         log("referent: XATO " + msg)
         return None
     if prev.get("sha") == key:
-        cur = dict(prev, checkedAt=now, error="")
+        cur = dict(prev, checkedAt=now, error="", notify=REF_NOTIFY)
         if "sentTo" not in cur:
             cur["sentTo"] = ["me"]  # oldingi versiya faqat "me" ga yuborgan
         fb.set("tgprice/_ref", cur)
@@ -447,7 +447,8 @@ async def check_referent(fb, client=None, log=print, opener=urllib.request.urlop
     prev_files = fb.get("tgfiles/_ref") or {}
     n = fb.put_file("_ref", data, prev_files.get("n", 0), {"fileName": name})
     meta = {"msgId": max(int(time.time()), (prev.get("msgId") or 0) + 1), "sha": key, "fileName": name, "day": day,
-            "rows": nrows, "n": n, "size": len(data), "fetchedAt": now, "checkedAt": now, "error": "", "kind": "ref"}
+            "rows": nrows, "n": n, "size": len(data), "fetchedAt": now, "checkedAt": now, "error": "", "kind": "ref",
+            "notify": REF_NOTIFY}
     fb.set("tgprice/_ref", meta)
     log(f"referent: yangi ro'yxat — {name} ({nrows} qator)")
     await ref_notify(fb, client, meta, log, changed=True, first=not prev.get("sha"))
