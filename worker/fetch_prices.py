@@ -9,10 +9,16 @@ GitHub Actions har 10 daqiqada ishga tushiradi. Ish tartibi:
 
 Kerakli maxfiy sozlamalar (GitHub → Settings → Secrets and variables → Actions):
   TG_API_ID, TG_API_HASH, TG_SESSION, FB_BOT_EMAIL, FB_BOT_PASSWORD
+
+Qo'shimcha: har ~6 soatda rasmiy saytdan (mpa.uz) referent narxlar Excelini oladi. Ro'yxat o'zgargan bo'lsa,
+faylni "tgfiles/_ref" ga, ma'lumotini "tgprice/_ref" ga yozadi. Arzon Prays sahifasi (admin) uni o'qib,
+tekshirib, yangi referent sifatida saqlaydi va prayslarni qayta tekshiradi.
 """
 import asyncio
 import base64
 import datetime as dt
+import hashlib
+import io
 import json
 import os
 import re
@@ -21,6 +27,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 
 FB_API_KEY = os.environ.get("FB_API_KEY", "AIzaSyA50NZ2snvTz25g1f1xQ5L4d7T1FJhdmXc")
 FB_PROJECT = os.environ.get("FB_PROJECT", "arzon-prays")
@@ -329,8 +336,96 @@ async def run(fb: Firebase, client, log=print, folder_reader=None):
                 msg = "kanal topilmadi — havolani yoki papkani tekshiring"
             status["errors"][sid] = msg
             log(f"{sid}: XATO {msg}")
+    try:
+        await check_referent(fb, client, log)
+    except Exception as e:
+        log(f"referent: {e}")
     fb.set("tgprice/_status", status)
     return status
+
+
+# ---------------- 📋 Referent narxlar (rasmiy sayt, login kerak emas) ----------------
+REF_URL = os.environ.get("REF_URL", "https://api.mpa.uz/drug-catalog-api/v2/referent-price/excel")
+REF_EVERY = int(os.environ.get("REF_EVERY", str(6 * 3600)))  # necha soniyada bir tekshiriladi
+REF_MIN_BYTES = 200_000
+REF_MIN_ROWS = 3000
+_ref_next = 0.0
+
+
+def fetch_referent(opener=urllib.request.urlopen):
+    """rasmiy saytdan eng yangi referent Excelini oladi -> (baytlar, fayl nomi, ro'yxat sanasi 'YYYY-MM-DD')"""
+    req = urllib.request.Request(REF_URL, headers={"user-agent": "Mozilla/5.0 (ArzonPrays bot)", "accept": "*/*"})
+    with opener(req, timeout=120) as r:
+        data = r.read(MAX_BYTES + 1)
+        disp = (r.headers.get("content-disposition") if getattr(r, "headers", None) else "") or ""
+    if len(data) > MAX_BYTES:
+        raise ValueError("fayl juda katta")
+    if len(data) < REF_MIN_BYTES or data[:2] != b"PK":
+        raise ValueError(f"Excel fayl kelmadi ({len(data)} bayt) — sayt bloklagan bo'lishi mumkin")
+    m = re.search(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)", disp, re.I)
+    name = urllib.parse.unquote(m.group(1)).strip() if m else "referent-prices.xlsx"
+    d = re.search(r"(\d{4}-\d{2}-\d{2})", name)
+    return data, name, (d.group(1) if d else "")
+
+
+def referent_key(data: bytes):
+    """faylning MAZMUNI bo'yicha kalit (sayt har safar baytlarini biroz boshqacha yaratadi).
+    Qatorlar tartibi va katak manzillari hisobga olinmaydi -> (kalit, qatorlar soni)"""
+    z = zipfile.ZipFile(io.BytesIO(data))
+    sheets = sorted(n for n in z.namelist() if n.startswith("xl/worksheets/") and n.endswith(".xml"))
+    if not sheets:
+        raise ValueError("Excel ichida varaq topilmadi")
+    xml = z.read(sheets[0]).decode("utf-8", errors="replace")
+    rows = re.findall(r"<row\b.*?</row>", xml, re.S)
+    clean = sorted(re.sub(r'\s(?:r|spans)="[^"]*"', "", x) for x in rows)
+    h = hashlib.sha1()
+    for x in clean:
+        h.update(x.encode())
+        h.update(b"\n")
+    try:
+        h.update(z.read("xl/sharedStrings.xml"))
+    except KeyError:
+        pass
+    return h.hexdigest(), max(0, len(rows) - 1)
+
+
+async def check_referent(fb, client=None, log=print, opener=urllib.request.urlopen, force=False):
+    global _ref_next
+    if not force and time.time() < _ref_next:
+        return None
+    _ref_next = time.time() + REF_EVERY
+    prev = fb.get("tgprice/_ref") or {}
+    now = _now()
+    try:
+        data, name, day = fetch_referent(opener)
+        key, nrows = referent_key(data)
+        if nrows < REF_MIN_ROWS:
+            raise ValueError(f"faylda qatorlar juda kam ({nrows} ta)")
+    except Exception as e:
+        msg = f"{type(e).__name__}: {e}"[:200]
+        fb.set("tgprice/_ref", dict(prev, checkedAt=now, error=msg))
+        log("referent: XATO " + msg)
+        return None
+    if prev.get("sha") == key:
+        fb.set("tgprice/_ref", dict(prev, checkedAt=now, error=""))
+        log(f"referent: yangi ro'yxat yo'q ({prev.get('day') or prev.get('fileName')})")
+        return None
+    prev_files = fb.get("tgfiles/_ref") or {}
+    n = fb.put_file("_ref", data, prev_files.get("n", 0), {"fileName": name})
+    meta = {"msgId": max(int(time.time()), (prev.get("msgId") or 0) + 1), "sha": key, "fileName": name, "day": day,
+            "rows": nrows, "n": n, "size": len(data), "fetchedAt": now, "checkedAt": now, "error": "", "kind": "ref"}
+    fb.set("tgprice/_ref", meta)
+    log(f"referent: yangi ro'yxat — {name} ({nrows} qator)")
+    if client is not None:
+        try:
+            first = not prev.get("sha")
+            txt = ("📋 Referent narxlar avtomatik kuzatuvi ishga tushdi. Hozirgi rasmiy ro'yxat: " if first
+                   else "📋 Yangi referent narxlar ro'yxati chiqdi: ") + (day or name) + f" ({nrows} ta dori).\n" + \
+                  "Arzon Prays'ni admin sifatida ochganingizda o'zi qo'llanadi va prayslar qayta tekshiriladi."
+            await client.send_message("me", txt)
+        except Exception as e:
+            log(f"referent xabari yuborilmadi: {e}")
+    return meta
 
 
 # ---------------- ✈️ Buyurtmalarni agentlarga yuborish (sayt "Hammasiga jo'natish") ----------------
