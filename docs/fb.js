@@ -27,10 +27,17 @@
     return err('invalid_argument', 'HTTP ' + status + ' ' + (text || '').slice(0, 200));
   }
 
+  // har bir so'rovga vaqt chegarasi: internet osilib qolsa so'rov abadiy kutmaydi
+  function fetchT(url, opts, ms) {
+    if (typeof AbortController === 'undefined') return fetch(url, opts);
+    const ac = new AbortController(); const t = setTimeout(() => ac.abort(), ms || 25000);
+    return fetch(url, Object.assign({}, opts, { signal: ac.signal })).finally(() => clearTimeout(t));
+  }
+
   // ---------- kirish ----------
   async function signIn(email, password) {
     let r;
-    try { r = await fetch(AUTH, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, password, returnSecureToken: true }) }); }
+    try { r = await fetchT(AUTH, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, password, returnSecureToken: true }) }); }
     catch (e) { throw err('unavailable', 'Internet yo\'q'); }
     const j = await r.json().catch(() => ({}));
     if (!r.ok) {
@@ -44,7 +51,7 @@
   }
   async function signInAnon() {
     let r;
-    try { r = await fetch(SIGNUP, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ returnSecureToken: true }) }); }
+    try { r = await fetchT(SIGNUP, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ returnSecureToken: true }) }); }
     catch (e) { throw err('unavailable', 'Internet yo\'q'); }
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw err('unavailable', ((j.error && j.error.message) || ('HTTP ' + r.status)) === 'ADMIN_ONLY_OPERATION' ? 'Firebase\'da "Anonymous" kirish yoqilmagan' : ((j.error && j.error.message) || 'xato'));
@@ -58,19 +65,22 @@
   async function refresh() {
     if (!st.rt) throw err('not_granted', 'kirish kerak');
     let r;
-    try { r = await fetch(TOKEN, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'grant_type=refresh_token&refresh_token=' + encodeURIComponent(st.rt) }); }
+    try { r = await fetchT(TOKEN, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'grant_type=refresh_token&refresh_token=' + encodeURIComponent(st.rt) }); }
     catch (e) { throw err('unavailable', 'Internet yo\'q'); }
     const j = await r.json().catch(() => ({}));
     if (!r.ok) { if (r.status === 400) { lsSet(LS_RT, null); st.rt = null; } throw err(r.status === 400 ? 'not_granted' : 'unavailable', 'sessiya tugadi'); }
     setTokens(j.id_token, j.refresh_token, +j.expires_in, null, j.user_id);
   }
-  async function token() { if (!st.idToken || Date.now() > st.exp) await refresh(); return st.idToken; }
+  // bir vaqtda kelgan so'rovlar tokenni bir marta yangilaydi
+  let refreshing = null;
+  function refreshOnce() { if (!refreshing) refreshing = refresh().finally(() => { refreshing = null; }); return refreshing; }
+  async function token() { if (!st.idToken || Date.now() > st.exp) await refreshOnce(); return st.idToken; }
 
   // ---------- Firestore REST ----------
   async function call(method, url, body, again) {
     const t = await token();
     let r;
-    try { r = await fetch(url, { method, headers: Object.assign({ authorization: 'Bearer ' + t }, body ? { 'content-type': 'application/json' } : {}), body: body ? JSON.stringify(body) : undefined }); }
+    try { r = await fetchT(url, { method, headers: Object.assign({ authorization: 'Bearer ' + t }, body ? { 'content-type': 'application/json' } : {}), body: body ? JSON.stringify(body) : undefined }, 40000); }
     catch (e) { throw err('unavailable', 'Internet yo\'q'); }
     if (r.status === 401 && !again) { st.exp = 0; return call(method, url, body, true); }
     return r;
@@ -143,8 +153,10 @@
   }
   async function getChunks(coll, id) {
     const m = await getDoc(coll + '/' + id); if (!m.exists) throw err('not_found', 'fayl topilmadi');
-    const meta = m.data(); const parts = [];
-    for (let i = 0; i < meta.n; i++) { const c = await getDoc(coll + '/' + id + '__' + i); if (!c.exists) throw err('not_found', 'fayl bo\'lagi topilmadi'); parts.push(c.data().b); }
+    const meta = m.data(); const n = meta.n || 1; const parts = new Array(n); let next = 0;
+    // bo'laklar 4 tadan parallel yuklanadi (avval birin-ketin edi)
+    const worker = async () => { while (next < n) { const i = next++; const c = await getDoc(coll + '/' + id + '__' + i); if (!c.exists) throw err('not_found', 'fayl bo\'lagi topilmadi'); parts[i] = c.data().b; } };
+    await Promise.all(Array.from({ length: Math.min(4, n) }, worker));
     return { meta, u8: unb64(parts.join('')) };
   }
   const assets = {
@@ -213,7 +225,7 @@
   async function start() {
     st.rt = lsGet(LS_RT); st.email = lsGet(LS_EMAIL); st.staff = lsGet(LS_STAFF) || '';
     if (st.rt) {
-      try { await refresh(); }
+      try { await refreshOnce(); }
       catch (e) { if (e.code === 'unavailable') { /* internet yo'q: baribir urinib ko'ramiz */ } else await loginUI('Sessiya tugagan, qayta kiring.'); }
     } else await loginUI();
     window.claude = { use: async (name) => (name === 'db' ? db : name === 'assets' ? assets : null) };
