@@ -349,7 +349,37 @@ REF_URL = os.environ.get("REF_URL", "https://api.mpa.uz/drug-catalog-api/v2/refe
 REF_EVERY = int(os.environ.get("REF_EVERY", str(6 * 3600)))  # necha soniyada bir tekshiriladi
 REF_MIN_BYTES = 200_000
 REF_MIN_ROWS = 3000
+# yangi ro'yxat haqida xabar kimlarga boradi ("me" = bot akkauntining Избранное'si)
+REF_NOTIFY = [x.strip() for x in os.environ.get("REF_NOTIFY", "me,@ShoxruxRuzimatov_Farm_01").split(",") if x.strip()]
 _ref_next = 0.0
+
+
+async def ref_notify(fb, client, meta, log=print, changed=True, first=False):
+    """xabarni hali olmaganlarga yuboradi; kim olganini meta['sentTo'] da saqlaydi"""
+    if client is None:
+        return
+    sent = list(meta.get("sentTo") or [])
+    what = (meta.get("day") or meta.get("fileName") or "") + f" ({meta.get('rows', '?')} ta dori)"
+    if changed and not first:
+        txt = "📋 Yangi referent narxlar ro'yxati chiqdi: " + what + ".\n" + \
+              "Arzon Prays'ni admin sifatida ochganingizda o'zi qo'llanadi va prayslar qayta tekshiriladi."
+    else:
+        txt = "📋 Referent narxlar avtomatik kuzatuvi ishlayapti. Hozirgi rasmiy ro'yxat: " + what + ".\n" + \
+              "Yangi ro'yxat chiqqanda shu yerga xabar keladi."
+    new = False
+    for to in REF_NOTIFY:
+        if to in sent:
+            continue
+        try:
+            ent = await resolve_to(client, to)
+            await client.send_message(ent, txt)
+            sent.append(to)
+            new = True
+        except Exception as e:
+            log(f"referent xabari {to} ga yuborilmadi: {e}")
+    if new:
+        meta["sentTo"] = sent
+        fb.set("tgprice/_ref", meta)
 
 
 def fetch_referent(opener=urllib.request.urlopen):
@@ -407,8 +437,12 @@ async def check_referent(fb, client=None, log=print, opener=urllib.request.urlop
         log("referent: XATO " + msg)
         return None
     if prev.get("sha") == key:
-        fb.set("tgprice/_ref", dict(prev, checkedAt=now, error=""))
+        cur = dict(prev, checkedAt=now, error="")
+        if "sentTo" not in cur:
+            cur["sentTo"] = ["me"]  # oldingi versiya faqat "me" ga yuborgan
+        fb.set("tgprice/_ref", cur)
         log(f"referent: yangi ro'yxat yo'q ({prev.get('day') or prev.get('fileName')})")
+        await ref_notify(fb, client, cur, log, changed=False)  # yangi qo'shilgan qabul qiluvchilarga bir marta
         return None
     prev_files = fb.get("tgfiles/_ref") or {}
     n = fb.put_file("_ref", data, prev_files.get("n", 0), {"fileName": name})
@@ -416,15 +450,7 @@ async def check_referent(fb, client=None, log=print, opener=urllib.request.urlop
             "rows": nrows, "n": n, "size": len(data), "fetchedAt": now, "checkedAt": now, "error": "", "kind": "ref"}
     fb.set("tgprice/_ref", meta)
     log(f"referent: yangi ro'yxat — {name} ({nrows} qator)")
-    if client is not None:
-        try:
-            first = not prev.get("sha")
-            txt = ("📋 Referent narxlar avtomatik kuzatuvi ishga tushdi. Hozirgi rasmiy ro'yxat: " if first
-                   else "📋 Yangi referent narxlar ro'yxati chiqdi: ") + (day or name) + f" ({nrows} ta dori).\n" + \
-                  "Arzon Prays'ni admin sifatida ochganingizda o'zi qo'llanadi va prayslar qayta tekshiriladi."
-            await client.send_message("me", txt)
-        except Exception as e:
-            log(f"referent xabari yuborilmadi: {e}")
+    await ref_notify(fb, client, meta, log, changed=True, first=not prev.get("sha"))
     return meta
 
 
