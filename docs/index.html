@@ -833,6 +833,7 @@ tr.seeflash td, .mc.seeflash { animation: seef .8s steps(1) infinite; }
 .notice.wask.on { background: #eef6f1; }
 :root[data-theme="dark"] .notice.wask { background: #15352a; border-color: #2b6b4b; color: #d5f0e0; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .notice.wask { background: #15352a; border-color: #2b6b4b; color: #d5f0e0; } }
+.ait-n .ait-mk { display: block; margin-top: 2px; font-size: 12px; font-weight: 500; color: var(--muted, #7a8a82); line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* v84: 3D menyu (emoji tepada) va katta versiya belgisi */
 /* v86: internet tezligi — Tez / Yaxshi / Yomon / Yo'q */
 .netdot { width: auto; height: 32px; display: inline-flex; align-items: center; gap: 6px; padding: 0 11px 0 9px; border-radius: 999px; border: 1px solid #d3ddd7; background: linear-gradient(180deg, #fff, #eef3f0); box-shadow: 0 2px 0 #c5d2cb, 0 3px 8px rgba(16,40,30,.10); font: 800 13px system-ui, sans-serif; color: #5a6b62; white-space: nowrap; align-self: center; animation: none; }
@@ -1763,7 +1764,7 @@ function buyStats() {
     const k = itemKey(it.n);
     if (!m.has(k)) m.set(k, { k, name: it.n, days: new Set(), qty: 0, n: 0, last: '' });
     const s = m.get(k); s.days.add(ord.date); s.qty += it.q; s.n++;
-    if (ord.date >= s.last) { s.last = ord.date; s.name = it.n; }
+    if (ord.date >= s.last) { s.last = ord.date; s.name = it.n; s.mk = it.mk || ((S.offerByKey.get(ord.sup + '|' + it.n) || {}).maker) || s.mk || ''; }
   }
   for (const s of m.values()) {
     const d = [...s.days].sort(); s.times = d.length; s.first = d[0];
@@ -1831,7 +1832,7 @@ function aiBlock() {
 function aiRow(s) {
   const o = bestOfferFor(s.k); const inC = o && cartQty(o);
   const can = o && !inC;
-  return `<div class="ait-r${can && AI.unsel && AI.unsel.has(s.k) ? ' off' : ''}"><label class="ait-c">${can ? `<input type="checkbox" data-aisel="${esc(s.k)}"${AI.unsel && AI.unsel.has(s.k) ? '' : ' checked'}>` : ''}</label><div class="ait-n"><b>${esc(s.name)}</b><small class="ait-mob">${o ? esc(o.sup.name) : ''}</small></div>
+  return `<div class="ait-r${can && AI.unsel && AI.unsel.has(s.k) ? ' off' : ''}"><label class="ait-c">${can ? `<input type="checkbox" data-aisel="${esc(s.k)}"${AI.unsel && AI.unsel.has(s.k) ? '' : ' checked'}>` : ''}</label><div class="ait-n"><b>${esc(s.name)}</b>${(() => { const mk = s.mk || (o && o.maker) || ''; return mk ? `<small class="ait-mk">🏭 ${esc(mk)}</small>` : ''; })()}<small class="ait-mob">${o ? esc(o.sup.name) : ''}</small></div>
     <div class="ait-d"><span class="ait-late">${esc(ageText(s.last))}</span></div>
     <div class="ait-s">${o ? esc(o.sup.name) : '<span class="bad-t">praysda yo\'q</span>'}</div>
     <div class="ait-p num">${o ? fmt(o.price) : '—'}</div>
