@@ -419,6 +419,123 @@ def referent_key(data: bytes):
     return h.hexdigest(), max(0, len(rows) - 1)
 
 
+def _xlsx_rows(data: bytes):
+    """xlsx ning birinchi varag'ini qatorlar ro'yxatiga aylantiradi (kutubxonasiz)"""
+    import xml.etree.ElementTree as ET
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    z = zipfile.ZipFile(io.BytesIO(data))
+    shared = []
+    if "xl/sharedStrings.xml" in z.namelist():
+        for si in ET.fromstring(z.read("xl/sharedStrings.xml")).iter(ns + "si"):
+            shared.append("".join(t.text or "" for t in si.iter(ns + "t")))
+    sheet = sorted(n for n in z.namelist() if n.startswith("xl/worksheets/") and n.endswith(".xml"))[0]
+    out = []
+    for row in ET.fromstring(z.read(sheet)).iter(ns + "row"):
+        cells = {}
+        for c in row.iter(ns + "c"):
+            ref = c.get("r") or ""
+            letters = re.match(r"[A-Z]+", ref)
+            if not letters:
+                continue
+            col = 0
+            for ch in letters.group(0):
+                col = col * 26 + (ord(ch) - 64)
+            t = c.get("t")
+            if t == "inlineStr":
+                v = "".join(x.text or "" for x in c.iter(ns + "t"))
+            else:
+                ve = c.find(ns + "v")
+                v = ve.text if ve is not None else None
+                if t == "s" and v is not None:
+                    v = shared[int(v)] if int(v) < len(shared) else ""
+            cells[col - 1] = v
+        if cells:
+            out.append([cells.get(i) for i in range(max(cells) + 1)])
+    return out
+
+
+def _num(v):
+    if v is None:
+        return None
+    try:
+        return float(str(v).replace("\u00a0", "").replace(" ", "").replace(",", "."))
+    except ValueError:
+        return None
+
+
+def referent_prices(data: bytes):
+    """referent Excel -> {kalit: optom narx}; kalit — 'ИД упаковки' (bo'lmasa nomi+qadog'i)"""
+    rows = _xlsx_rows(data)
+    h = next((i for i, r in enumerate(rows[:50]) if re.search("торговая марка", "|".join(str(x or "") for x in r), re.I)
+              and re.search("оптов", "|".join(str(x or "") for x in r), re.I)), -1)
+    if h < 0:
+        raise ValueError("referent fayl tanilmadi")
+    head = [re.sub(r"\s+", " ", str(x or "")).strip().lower() for x in rows[h]]
+    col = lambda pat: next((i for i, x in enumerate(head) if re.search(pat, x)), -1)
+    cb, cp, co, ci = col("торговая марка"), col("упаковка"), col("оптов"), col("ид упаковки")
+    out = {}
+    for r in rows[h + 1:]:
+        g = lambda i: r[i] if 0 <= i < len(r) else None
+        if not g(cb):
+            continue
+        opt = _num(g(co))
+        if opt is None:
+            continue
+        idv = _num(g(ci)) if ci >= 0 else None
+        key = str(int(idv)) if idv else (str(g(cb)).strip().lower() + "|" + str(g(cp) or "").strip().lower())
+        out[key] = round(opt, 2)
+    return out
+
+
+def referent_diff(old: dict, new: dict):
+    """ikki referent ro'yxat farqi"""
+    cheaper = sum(1 for k, v in new.items() if k in old and v < old[k])
+    pricier = sum(1 for k, v in new.items() if k in old and v > old[k])
+    added = sum(1 for k in new if k not in old)
+    removed = sum(1 for k in old if k not in new)
+    return {"old": len(old), "new": len(new), "cheaper": cheaper, "pricier": pricier, "added": added, "removed": removed}
+
+
+def _fmt(n):
+    return f"{int(n):,}".replace(",", " ")
+
+
+def ref_change_text(meta, prev, d):
+    """yangi ro'yxat haqidagi xabar: oldin/hozir soni va nima o'zgargani"""
+    day, pday = meta.get("day") or meta.get("fileName") or "", prev.get("day") or prev.get("fileName") or ""
+    if d is None:
+        return (f"📋 Yangi referent narxlar ro'yxati chiqdi: {day} ({_fmt(meta.get('rows', 0))} ta dori).\n"
+                f"Oldingisi: {pday} ({_fmt(prev.get('rows', 0))} ta dori). Farqini hisoblab bo'lmadi.\n"
+                "Arzon Prays'ni admin sifatida ochganingizda o'zi qo'llanadi va prayslar qayta tekshiriladi.")
+    moved = d["cheaper"] + d["pricier"] + d["added"] + d["removed"]
+    head = f"📋 Referent narxlar: {pday} → {day}\nOldin: {_fmt(d['old'])} ta dori → hozir: {_fmt(d['new'])} ta dori"
+    if d["new"] != d["old"]:
+        head += f" ({'+' if d['new'] > d['old'] else '−'}{_fmt(abs(d['new'] - d['old']))})"
+    if not moved:
+        return head + "\n⚪ Narxlar O'ZGARMADI — ro'yxat bir xil, faqat fayl qayta chiqarilgan."
+    return (head + "\n✅ Haqiqatan O'ZGARDI:\n"
+            f"⬇️ {_fmt(d['cheaper'])} ta arzonlashdi\n⬆️ {_fmt(d['pricier'])} ta qimmatlashdi\n"
+            f"➕ {_fmt(d['added'])} ta yangi qo'shildi\n✖️ {_fmt(d['removed'])} ta ro'yxatdan chiqdi\n"
+            "Arzon Prays'ni admin sifatida ochganingizda o'zi qo'llanadi va prayslar qayta tekshiriladi.")
+
+
+async def ref_send(client, text, log=print):
+    if client is None:
+        return
+    for to in REF_NOTIFY:
+        try:
+            await client.send_message(await resolve_to(client, to), text)
+        except Exception as e:
+            log(f"referent xabari {to} ga yuborilmadi: {e}")
+
+
+def _old_ref_file(fb, prev_files):
+    n = int(prev_files.get("n") or 0)
+    if not n:
+        return b""
+    return base64.b64decode("".join((fb.get(f"tgfiles/_ref__{i}") or {}).get("b", "") for i in range(n)))
+
+
 async def check_referent(fb, client=None, log=print, opener=urllib.request.urlopen, force=False):
     global _ref_next
     if not force and time.time() < _ref_next:
@@ -429,6 +546,10 @@ async def check_referent(fb, client=None, log=print, opener=urllib.request.urlop
     try:
         data, name, day = fetch_referent(opener)
         key, nrows = referent_key(data)
+        try:  # sarlavha va bo'sh qatorlarsiz — haqiqiy dorilar soni
+            nrows = len(referent_prices(data)) or nrows
+        except Exception:
+            pass
         if nrows < REF_MIN_ROWS:
             raise ValueError(f"faylda qatorlar juda kam ({nrows} ta)")
     except Exception as e:
@@ -438,6 +559,12 @@ async def check_referent(fb, client=None, log=print, opener=urllib.request.urlop
         return None
     if prev.get("sha") == key:
         cur = dict(prev, checkedAt=now, error="", notify=REF_NOTIFY)
+        if day and prev.get("day") and day != prev.get("day"):
+            # saytda yangi sana bilan fayl chiqdi, lekin ichidagi ro'yxat aynan o'sha — "o'zgarmadi" deb xabar beramiz
+            await ref_send(client, f"📋 mpa.uz'da yangi sanali ro'yxat chiqdi: {prev.get('day')} → {day}\n"
+                                   f"Oldin: {_fmt(prev.get('rows', 0))} ta dori → hozir: {_fmt(nrows)} ta dori\n"
+                                   "⚪ Hech narsa O'ZGARMADI — ro'yxat aynan oldingisi bilan bir xil.", log)
+            cur.update(day=day, fileName=name)
         if "sentTo" not in cur:
             cur["sentTo"] = ["me"]  # oldingi versiya faqat "me" ga yuborgan
         fb.set("tgprice/_ref", cur)
@@ -445,13 +572,29 @@ async def check_referent(fb, client=None, log=print, opener=urllib.request.urlop
         await ref_notify(fb, client, cur, log, changed=False)  # yangi qo'shilgan qabul qiluvchilarga bir marta
         return None
     prev_files = fb.get("tgfiles/_ref") or {}
+    diff = None
+    if prev.get("sha"):
+        try:  # eski fayl bilan solishtiramiz (ustidan yozilishidan oldin)
+            old = _old_ref_file(fb, prev_files)
+            if old:
+                diff = referent_diff(referent_prices(old), referent_prices(data))
+        except Exception as e:
+            log(f"referent: farqni hisoblab bo'lmadi: {e}")
     n = fb.put_file("_ref", data, prev_files.get("n", 0), {"fileName": name})
     meta = {"msgId": max(int(time.time()), (prev.get("msgId") or 0) + 1), "sha": key, "fileName": name, "day": day,
             "rows": nrows, "n": n, "size": len(data), "fetchedAt": now, "checkedAt": now, "error": "", "kind": "ref",
             "notify": REF_NOTIFY}
     fb.set("tgprice/_ref", meta)
-    log(f"referent: yangi ro'yxat — {name} ({nrows} qator)")
-    await ref_notify(fb, client, meta, log, changed=True, first=not prev.get("sha"))
+    log(f"referent: yangi ro'yxat — {name} ({nrows} qator) {diff or ''}")
+    if prev.get("sha"):
+        if diff is not None:
+            meta["diff"] = diff
+        if client is not None:
+            meta["sentTo"] = list(REF_NOTIFY)
+        fb.set("tgprice/_ref", meta)
+        await ref_send(client, ref_change_text(meta, prev, diff), log)
+    else:
+        await ref_notify(fb, client, meta, log, changed=True, first=True)
     return meta
 
 
