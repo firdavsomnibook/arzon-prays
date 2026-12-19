@@ -94,3 +94,23 @@ Prayslar va referent ro'yxati katta, ular alohida saqlanadi:
 - Narxlarni solishtirishda `effektiv narx` (aksiya hisobga olingan) Arzon Prays ichida hisoblanadi; bu yerda
   xom narx beriladi.
 - Referent narxlar manbasi: `https://api.mpa.uz/drug-catalog-api/v2/referent-price/excel` (bot har 6 soatda oladi).
+
+## SHI ONE uchun: buyurtmani kirim (prixod) qilib olish
+
+Maqsad: Arzon Prays'da «Buyurtma berildi» bosilgan har buyurtma SHI ONE'da kirim hujjatiga aylansin.
+
+1. `orders` to'plamini o'qing (`GET .../documents/orders?pageSize=300`). Har hujjat = bitta buyurtma:
+   `{id, sup, supName, staff, date, at, items: [{n, q, p, mk}]}`.
+   - `id` — buyurtma raqami. SHI ONE qaysi `id` larni olganini **o'zi saqlasin** (ikki marta kirim bo'lmasin).
+   - `date` — buyurtma sanasi (YYYY-MM-DD), `at` — aniq vaqt (ISO).
+   - `sup` — optovik id, `supName` — optovik nomi, `staff` — buyurtma bergan xodim.
+   - `items[].n` — dori nomi (optovik praysidagidek), `q` — soni, `p` — bir dona olish narxi (so'm), `mk` — ishlab chiqaruvchi.
+2. Yaroqlilik muddati va referent narxi kerak bo'lsa: `suppliers/<sup>` → `assetId` blobini oching, `items` ichidan
+   nomi `n` ga teng qatorni toping → `yaroqlilik` (3-element) va `referent_qatori` (5-element).
+   Referent qatori ≥ 0 bo'lsa, `referent` blobidagi `rows[referent_qatori]` → optom va chakana chegara narxlari.
+3. Sotuv narxi tavsiyasi: `olish narxi × (1 + ustama%)`, lekin referent chakana chegarasidan oshmasin.
+   Ustama `settings/main` dagi `markup` (odatda 20).
+4. Yangi buyurtmalarni bilish: har necha daqiqada `orders` ni o'qib, hali olinmagan `id` larni kirim qiling.
+
+Kirish uchun SHI ONE'ga Firebase Console → Authentication'da **alohida email/parol** oching (faqat o'qish uchun).
+Arzon Prays hujjatlariga SHI ONE **hech narsa yozmasin**.
