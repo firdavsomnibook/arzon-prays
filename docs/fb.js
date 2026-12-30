@@ -109,15 +109,24 @@
     const r = await call('GET', FS + '/' + enc(path));
     if (r.status === 404) return snap(path.split('/').pop(), undefined);
     if (!r.ok) throw httpErr(r.status, await r.text());
-    const j = await r.json(); return snap(path.split('/').pop(), fromFields(j.fields));
+    const j = await r.json(); return Object.assign(snap(path.split('/').pop(), fromFields(j.fields)), { ut: j.updateTime || '' });
   }
-  async function setDoc(path, data) {
-    const r = await call('PATCH', FS + '/' + enc(path), { fields: toFields(data) });
+  // pre: '' — hujjat hali yo'q bo'lsin, '<vaqt>' — shu vaqtdan beri o'zgarmagan bo'lsin (boshqa qurilma o'zgartirgan bo'lsa — 'conflict')
+  async function setDoc(path, data, pre) {
+    const q = pre === undefined ? '' : '?' + (pre ? 'currentDocument.updateTime=' + encodeURIComponent(pre) : 'currentDocument.exists=false');
+    const r = await call('PATCH', FS + '/' + enc(path) + q, { fields: toFields(data) });
+    if (pre !== undefined && (r.status === 400 || r.status === 409 || r.status === 412)) throw err('conflict', 'boshqa qurilma o\'zgartirdi');
     if (!r.ok) throw httpErr(r.status, await r.text());
   }
   async function delDoc(path) {
     const r = await call('DELETE', FS + '/' + enc(path));
     if (!r.ok && r.status !== 404) throw httpErr(r.status, await r.text());
+  }
+  // since vaqtidan beri yozilgan hujjatlar (jonli yangilanish uchun): o'zgarish bo'lmasa — 1 ta o'qish
+  async function changes(name, since) {
+    const r = await call('POST', FS + ':runQuery', { structuredQuery: { from: [{ collectionId: name }], where: { fieldFilter: { field: { fieldPath: 'u' }, op: 'GREATER_THAN_OR_EQUAL', value: { timestampValue: since } } } } });
+    if (!r.ok) throw httpErr(r.status, await r.text());
+    return (await r.json()).filter((x) => x.document).map((x) => ({ id: x.document.name.split('/').pop(), data: fromFields(x.document.fields), ut: x.document.updateTime || '', u: ((x.document.fields || {}).u || {}).timestampValue || '' }));
   }
   async function listColl(name) {
     const docs = []; let page = '';
@@ -132,8 +141,8 @@
     return { docs, size: docs.length };
   }
   const db = {
-    doc: (path) => ({ id: path.split('/').pop(), path, get: () => getDoc(path), set: (d) => setDoc(path, d), delete: () => delDoc(path) }),
-    collection: (name) => ({ get: () => listColl(name) }),
+    doc: (path) => ({ id: path.split('/').pop(), path, get: () => getDoc(path), set: (d, pre) => setDoc(path, d, pre), delete: () => delDoc(path) }),
+    collection: (name) => ({ get: () => listColl(name), changes: (since) => changes(name, since) }),
   };
 
   // ---------- katta fayllar: gzip + base64 bo'laklarga bo'lib saqlanadi ----------
